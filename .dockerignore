@@ -1,0 +1,11 @@
+node_modules
+dist
+.git
+.gitignore
+npm-debug.log*
+Dockerfile
+docker-compose.yml
+.dockerignore
+playwright-report
+test-results
+_*.mjs

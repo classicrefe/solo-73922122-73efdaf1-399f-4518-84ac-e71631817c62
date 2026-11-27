@@ -1,0 +1,11 @@
+services:
+  tile-restoration:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tile-restoration-workbench:1.0.0
+    container_name: tile-restoration-workbench
+    ports:
+      # 宿主机 8080 -> 容器 80；如 8080 被占用可改成 "8090:80"
+      - "8080:80"
+    restart: unless-stopped
