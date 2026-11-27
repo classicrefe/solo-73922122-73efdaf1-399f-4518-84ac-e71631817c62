@@ -45,3 +45,60 @@ export function clearSavedState(): void {
     /* ignore */
   }
 }
+
+/* ---------------- 局部湿洗 · 贴带计划存档 ---------------- */
+
+export interface WashPlanData {
+  /** 起洗点砖 id */
+  startId: string | null;
+  /** 怕水砖 id 列表 */
+  fearIds: string[];
+  /** 已确认贴带的接缝 id 列表 */
+  taped: string[];
+}
+
+const WASH_KEY = 'tile-restoration-workbench-wash-v1';
+
+export function saveWashPlan(data: WashPlanData): void {
+  try {
+    localStorage.setItem(WASH_KEY, JSON.stringify(data));
+  } catch {
+    /* 存储不可用时静默 */
+  }
+}
+
+/**
+ * 读取湿洗计划，并按当前图面状态清洗：
+ * 起洗点/怕水砖必须仍是图上的砖，贴带确认必须对应仍存在的接缝；
+ * 存档损坏或与图面对不上的条目直接丢弃。
+ */
+export function loadWashPlan(state: WorkState): WashPlanData | undefined {
+  try {
+    const raw = localStorage.getItem(WASH_KEY);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as WashPlanData;
+    if (!parsed || !Array.isArray(parsed.fearIds) || !Array.isArray(parsed.taped)) {
+      return undefined;
+    }
+    const tileIds = new Set(state.tiles.map((t) => t.id));
+    const seamIds = new Set(state.seams.map((s) => s.id));
+    const startId = typeof parsed.startId === 'string' && tileIds.has(parsed.startId)
+      ? parsed.startId
+      : null;
+    const fearIds = [...new Set(parsed.fearIds)]
+      .filter((id): id is string => typeof id === 'string' && tileIds.has(id) && id !== startId);
+    const taped = [...new Set(parsed.taped)]
+      .filter((id): id is string => typeof id === 'string' && seamIds.has(id));
+    return { startId, fearIds, taped };
+  } catch {
+    return undefined;
+  }
+}
+
+export function clearWashPlan(): void {
+  try {
+    localStorage.removeItem(WASH_KEY);
+  } catch {
+    /* ignore */
+  }
+}

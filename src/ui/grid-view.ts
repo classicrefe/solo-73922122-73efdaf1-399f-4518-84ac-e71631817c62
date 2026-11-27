@@ -36,6 +36,20 @@ export interface PoseOverride {
   o?: 0 | 1 | 2 | 3;
 }
 
+/** 局部湿洗在方格图上的叠加信息 */
+export interface WashOverlay {
+  /** 起洗点砖 id */
+  startId: string | null;
+  /** 怕水砖 id 集合 */
+  fearIds: ReadonlySet<string>;
+  /** 待贴接缝 id 集合（最少条数方案） */
+  toTape: ReadonlySet<string>;
+  /** 已确认贴带的接缝 id 集合 */
+  taped: ReadonlySet<string>;
+  /** 漏水路径（砖 id 有序列表，全为不可封共边） */
+  leakPath: readonly string[];
+}
+
 export interface GridRenderOptions {
   state: WorkState;
   selectedTileId?: string | null;
@@ -45,6 +59,8 @@ export interface GridRenderOptions {
   preview?: Map<string, PoseOverride> | null;
   previewInvalid?: boolean;
   colorMap?: Map<string, number>;
+  /** 湿洗叠加层；null 表示未启用 */
+  wash?: WashOverlay | null;
 }
 
 function effective(t: Tile, preview?: Map<string, PoseOverride> | null): Required<PoseOverride> {
@@ -119,10 +135,15 @@ function renderTile(t: Tile, opts: GridRenderOptions): string {
     .join('');
 
   const fs = fontSizeFor(t.number);
+  const wash = opts.wash;
+  const isWashStart = wash?.startId === t.id;
+  const isFear = wash?.fearIds.has(t.id) ?? false;
+  const onLeakPath = wash?.leakPath.includes(t.id) ?? false;
   return `
-  <g class="tile ${selected ? 'selected' : ''} ${t.locked ? 'locked' : ''} ${invalid ? 'drag-invalid' : ''}"
+  <g class="tile ${selected ? 'selected' : ''} ${t.locked ? 'locked' : ''} ${invalid ? 'drag-invalid' : ''} ${onLeakPath ? 'on-leak-path' : ''}"
      data-tile-id="${t.id}" transform="translate(${tx(p.x)},${ty(p.y)})">
     ${selected ? `<rect class="select-halo" x="-5" y="-5" width="${CELL_PX + 10}" height="${CELL_PX + 10}" rx="12"/>` : ''}
+    ${onLeakPath ? `<rect class="leak-halo" x="-3" y="-3" width="${CELL_PX + 6}" height="${CELL_PX + 6}" rx="11"/>` : ''}
     <g class="tile-rot" transform="rotate(${p.o * 90} ${CELL_PX / 2} ${CELL_PX / 2})">
       <rect class="tile-shadow" x="2" y="3" width="52" height="52" rx="9"/>
       <rect class="tile-body" data-tile-body="1" x="1" y="1" width="54" height="54" rx="9"
@@ -152,6 +173,18 @@ function renderTile(t: Tile, opts: GridRenderOptions): string {
         <circle cx="47" cy="9" r="9" fill="#f59e0b" stroke="#92400e" stroke-width="1.4"/>
         <rect x="43.4" y="8.6" width="7.2" height="5.6" rx="1" fill="none" stroke="#3b2503" stroke-width="1.5"/>
         <path d="M44.8 8.8 V7 a3.2 3.2 0 0 1 6.4 0 v1.8" fill="none" stroke="#3b2503" stroke-width="1.5"/>
+      </g>` : ''}
+    ${isWashStart ? `
+      <g class="wash-badge wash-start" pointer-events="none">
+        <circle cx="10" cy="46" r="9"/>
+        <text x="10" y="49.5" text-anchor="middle">洗</text>
+        <title>起洗点：湿洗从这里开始</title>
+      </g>` : ''}
+    ${isFear ? `
+      <g class="wash-badge wash-fear" pointer-events="none">
+        <circle cx="10" cy="46" r="9"/>
+        <text x="10" y="49.5" text-anchor="middle">怕</text>
+        <title>怕水砖：不能被湿洗水浸到</title>
       </g>` : ''}
     ${isPending ? `<circle class="pending-dot" cx="9" cy="9" r="4.5" fill="#2563eb" stroke="#fff" stroke-width="1.5"/>` : ''}
   </g>`;
@@ -189,21 +222,50 @@ export function renderGridSvg(opts: GridRenderOptions): string {
     }
   }
 
+  const wash = opts.wash ?? null;
   const seams = state.seams
     .map((s) => {
       const g = seamGeometry(state, s.id, opts.preview);
       if (!g) return '';
       const active = opts.selectedSeamId === s.id;
+      const toTape = wash?.toTape.has(s.id) ?? false;
+      const taped = wash?.taped.has(s.id) ?? false;
+      // 防水带：沿缝方向的黄色贴带
+      const angle = (Math.atan2(g.y2 - g.y1, g.x2 - g.x1) * 180) / Math.PI;
+      const tapeBand = taped
+        ? `<g class="tape-band" transform="translate(${g.mx},${g.my}) rotate(${angle})" pointer-events="none">
+             <rect x="-25" y="-6.5" width="50" height="13" rx="3.5"/>
+             <line x1="-25" y1="0" x2="25" y2="0" class="tape-crease"/>
+           </g>`
+        : '';
       return `
-      <g class="seam-marker ${active ? 'active' : ''}" data-seam-id="${s.id}">
+      <g class="seam-marker ${active ? 'active' : ''} ${toTape ? 'to-tape' : ''} ${taped ? 'taped' : ''}" data-seam-id="${s.id}">
         <line x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}" class="seam-line"/>
+        ${tapeBand}
+        ${toTape && !taped ? `<circle cx="${g.mx}" cy="${g.my}" r="12.5" class="to-tape-ring" pointer-events="none"/>` : ''}
         <circle cx="${g.mx}" cy="${g.my}" r="12" class="seam-hit"/>
         <circle cx="${g.mx}" cy="${g.my}" r="8.5" class="seam-dot"/>
         <text x="${g.mx}" y="${g.my + 3.4}" text-anchor="middle" class="seam-no">${s.no}</text>
-        <title>接缝 J${s.no}：点击选中，可在右侧拆除</title>
+        <title>接缝 J${s.no}${taped ? '（已贴防水带，阻水）' : toTape ? '（待贴防水带）' : ''}：点击选中，可在右侧拆除</title>
       </g>`;
     })
     .join('');
+
+  // 漏水路径：穿过路径各砖中心的红虚线
+  let leakPath = '';
+  if (wash && wash.leakPath.length > 0) {
+    const pts = wash.leakPath
+      .map((id) => {
+        const t = state.tiles.find((x) => x.id === id);
+        if (!t) return null;
+        const p = effective(t, opts.preview);
+        return `${tx(p.x) + CELL_PX / 2},${ty(p.y) + CELL_PX / 2}`;
+      })
+      .filter((p): p is string => p !== null);
+    if (pts.length > 0) {
+      leakPath = `<polyline class="leak-path" points="${pts.join(' ')}" fill="none" pointer-events="none"/>`;
+    }
+  }
 
   const tiles = state.tiles.map((t) => renderTile(t, opts)).join('');
   const empty = state.tiles.length === 0
@@ -220,6 +282,7 @@ export function renderGridSvg(opts: GridRenderOptions): string {
     ${labels.join('')}
     ${tiles}
     ${seams}
+    ${leakPath}
     ${empty}
   </svg>`;
 }

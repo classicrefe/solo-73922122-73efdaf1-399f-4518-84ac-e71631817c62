@@ -12,9 +12,17 @@ import {
   getTile,
 } from '../domain/workbench';
 import { groupIdsOf } from '../domain/groups';
-import { buildDemoState, buildOverlapDemoState } from '../domain/demo';
-import { clearSavedState, loadState, saveState } from '../domain/storage';
-import { groupColorMap, renderGridSvg, SVG_W, type PoseOverride } from './grid-view';
+import { buildDemoState, buildOverlapDemoState, buildWashDemoState } from '../domain/demo';
+import {
+  clearSavedState,
+  clearWashPlan,
+  loadState,
+  loadWashPlan,
+  saveState,
+  saveWashPlan,
+} from '../domain/storage';
+import { computeWashPlan, pruneTapedSeams, type WashPlan } from '../domain/wash';
+import { groupColorMap, renderGridSvg, SVG_W, type PoseOverride, type WashOverlay } from './grid-view';
 
 export interface AppHandle {
   getState(): WorkState;
@@ -48,6 +56,7 @@ const SHELL = `
     <div class="top-actions">
       <button id="btn-demo" class="btn btn-primary" type="button">载入主演示</button>
       <button id="btn-demo-conflict" class="btn btn-warn" type="button">叠格冲突演练</button>
+      <button id="btn-demo-wash" class="btn btn-wash" type="button">湿洗演练</button>
       <button id="btn-clear" class="btn btn-ghost danger" type="button">清空全部</button>
     </div>
   </header>
@@ -61,6 +70,11 @@ const SHELL = `
         <span><i class="lg lg-lock"></i>金锁标＝现场核实锁定</span>
         <span><i class="lg lg-edge"></i>砖边蓝条＝点击选为相贴边</span>
         <span><i class="lg lg-seam"></i>圆点 Jn＝接缝，点击后可在右侧拆除</span>
+        <span><i class="lg lg-wash"></i>洗＝起洗点</span>
+        <span><i class="lg lg-fear"></i>怕＝怕水砖</span>
+        <span><i class="lg lg-totape"></i>橙圈＝待贴接缝</span>
+        <span><i class="lg lg-tape"></i>黄带＝已贴防水带</span>
+        <span><i class="lg lg-leak"></i>红虚线＝漏水路径</span>
         <span class="drag-tip">拖动砖体＝整组平移；方向键也可微调</span>
       </div>
     </section>
@@ -74,6 +88,7 @@ const SHELL = `
           <li>锁定：选中砖，在下方填入现场格位与朝向并锁定；再接缝时锁定砖不动。</li>
           <li>拆分：在「接缝记录」里点「拆缝」，砖原地不动，其余缝继续成组。</li>
           <li>冲突：点「叠格冲突演练」后按提示选边，可看到原因提示且原图/记录不变。</li>
+          <li>湿洗：点「湿洗演练」，在⑤把一块砖设为起洗点、再标怕水砖；按给出的最少条数逐条「确认贴带」。改图（移动/转动/拆缝）会取消相关贴带确认并自动复核。</li>
         </ol>
       </section>
 
@@ -98,6 +113,11 @@ const SHELL = `
         <div id="seam-list" class="seam-list"></div>
       </section>
 
+      <section class="card wash-card">
+        <h2>⑤ 局部湿洗 · 防水贴带</h2>
+        <div id="wash-body"></div>
+      </section>
+
       <section class="card log-card">
         <h2>操作记录</h2>
         <ul id="log-list" class="log-list"></ul>
@@ -110,6 +130,11 @@ export function createApp(root: HTMLElement): AppHandle {
   root.innerHTML = SHELL;
 
   let state: WorkState = loadState() ?? createInitialState();
+  // 局部湿洗计划：起洗点、怕水砖、已确认贴带的接缝（刷新后恢复）
+  const savedWash = loadWashPlan(state);
+  let washStartId: string | null = savedWash?.startId ?? null;
+  let washFearIds: string[] = savedWash?.fearIds ?? [];
+  let tapedSeams: Set<string> = new Set(savedWash?.taped ?? []);
   let selectedTileId: string | null = state.tiles[0]?.id ?? null;
   let selectedSeamId: string | null = null;
   let pendingEdge: { tileId: string; edge: EdgeIndex } | null = null;
@@ -129,9 +154,180 @@ export function createApp(root: HTMLElement): AppHandle {
   const cancelPickBtn = root.querySelector('#btn-cancel-pick') as HTMLButtonElement;
   const seamList = root.querySelector('#seam-list') as HTMLElement;
   const seamCount = root.querySelector('#seam-count') as HTMLElement;
+  const washBody = root.querySelector('#wash-body') as HTMLElement;
   const logList = root.querySelector('#log-list') as HTMLElement;
   const clearBtn = root.querySelector('#btn-clear') as HTMLButtonElement;
   const numberInput = root.querySelector('#tile-number-input') as HTMLInputElement;
+
+  /* ---------------- 湿洗计划 ---------------- */
+
+  function currentWashPlan(): WashPlan {
+    return computeWashPlan(state, { startId: washStartId, fearIds: washFearIds }, tapedSeams);
+  }
+
+  function persistWash(): void {
+    saveWashPlan({ startId: washStartId, fearIds: washFearIds, taped: [...tapedSeams] });
+  }
+
+  function resetWash(): void {
+    washStartId = null;
+    washFearIds = [];
+    tapedSeams = new Set();
+    clearWashPlan();
+  }
+
+  function washOverlay(): WashOverlay {
+    const plan = currentWashPlan();
+    return {
+      startId: washStartId,
+      fearIds: new Set(washFearIds),
+      toTape: new Set(plan.status === 'plan' ? plan.toTape : []),
+      taped: tapedSeams,
+      leakPath: plan.status === 'leak' ? plan.path : [],
+    };
+  }
+
+  function confirmTape(seamId: string): void {
+    const seam = state.seams.find((s) => s.id === seamId);
+    if (!seam || tapedSeams.has(seamId)) return;
+    tapedSeams.add(seamId);
+    persistWash();
+    const plan = currentWashPlan();
+    let text = `接缝 J${seam.no} 已确认贴带，该缝阻水。`;
+    if (plan.status === 'isolated') text += ' 全部怕水砖已隔开。';
+    else if (plan.status === 'plan') text += ` 还剩 ${plan.toTape.length} 条待贴。`;
+    notice = { kind: 'ok', text };
+    addLog('ok', text);
+    renderAll();
+  }
+
+  /** 选砖变化后，让提示条同步最新的湿洗结论（避免残留过期结论） */
+  function refreshWashNotice(): void {
+    const plan = currentWashPlan();
+    if (plan.status === 'leak') {
+      notice = { kind: 'error', text: '湿洗复核：怎么贴都隔不开，图上已用红虚线标出漏水路径（全为不可封共边）。' };
+    } else if (plan.status === 'isolated') {
+      notice = { kind: 'ok', text: '湿洗复核：已全部隔开，水路到不了任何怕水砖。' };
+    } else if (plan.status === 'plan') {
+      notice = { kind: 'info', text: `湿洗复核：待贴接缝 ${plan.toTape.length} 条（已是最少），请逐条确认贴带。` };
+    } else {
+      notice = null;
+    }
+  }
+
+  function renderWash(): void {
+    const plan = currentWashPlan();
+    const startTile = washStartId ? getTile(state, washStartId) : undefined;
+    const sel = selectedTileId ? getTile(state, selectedTileId) : undefined;
+    const selIsStart = sel !== undefined && sel.id === washStartId;
+    const selIsFear = sel !== undefined && washFearIds.includes(sel.id);
+
+    const fearChips = washFearIds.length === 0
+      ? '<span class="muted">尚未标出</span>'
+      : washFearIds
+          .map((id) => {
+            const t = getTile(state, id);
+            if (!t) return '';
+            return `<span class="wash-chip chip-fear">砖 ${escapeHtml(t.number)}<button type="button" class="chip-x" data-wash-fear-remove="${id}" title="移出怕水砖">×</button></span>`;
+          })
+          .join('');
+
+    let verdict: string;
+    if (plan.status === 'idle') {
+      verdict = '<p class="muted">点选一块砖「设为起洗点」，再从其余砖中标出至少一块怕水砖；这里会给出条数最少的贴带方案。</p>';
+    } else if (plan.status === 'isolated') {
+      verdict = `<div class="wash-verdict verdict-ok">✓ 已全部隔开：水路到不了任何怕水砖。${tapedSeams.size > 0 ? '当前贴带有效。' : '无需贴带。'}</div>`;
+    } else if (plan.status === 'leak') {
+      const names = plan.path.map((id) => `砖 ${escapeHtml(getTile(state, id)?.number ?? '?')}`).join(' → ');
+      verdict = `<div class="wash-verdict verdict-leak">⚠ 怎么贴都隔不开：存在全由不可封共边连成的漏水路径<br><b>${names}</b><br>可先改图（移开砖或沿水路补登接缝）再复核。</div>`;
+    } else {
+      const rows = plan.toTape
+        .map((sid) => {
+          const s = state.seams.find((x) => x.id === sid)!;
+          const a = getTile(state, s.a);
+          const b = getTile(state, s.b);
+          return `<div class="wash-seam-row">
+            <span class="wash-seam-desc"><b>J${s.no}</b> 砖 ${escapeHtml(a?.number ?? '?')}·${EDGE_LABELS[s.ea]} ↔ 砖 ${escapeHtml(b?.number ?? '?')}·${EDGE_LABELS[s.eb]}</span>
+            <button type="button" class="btn btn-small btn-tape" data-wash-tape="${s.id}">确认贴带</button>
+          </div>`;
+        })
+        .join('');
+      verdict = `<div class="wash-verdict verdict-plan">待贴接缝 <b>${plan.toTape.length}</b> 条（已是最少），请逐条确认贴带：</div>${rows}`;
+    }
+
+    const tapedList = state.seams.filter((s) => tapedSeams.has(s.id));
+    const tapedHtml = tapedList.length > 0
+      ? `<div class="wash-taped">已贴带：${tapedList.map((s) => `<span class="wash-chip chip-taped">J${s.no} ✓</span>`).join('')}</div>`
+      : '';
+
+    const selLabel = sel ? `（砖 ${escapeHtml(sel.number)}）` : '';
+    washBody.innerHTML = `
+      <div class="wash-row">
+        <span class="wash-label">起洗点</span>
+        ${startTile ? `<span class="wash-chip chip-start">砖 ${escapeHtml(startTile.number)}</span>` : '<span class="muted">未设置</span>'}
+      </div>
+      <div class="wash-row">
+        <span class="wash-label">怕水砖</span>
+        <span class="wash-chips">${fearChips}</span>
+      </div>
+      <div class="wash-actions">
+        <button type="button" id="wash-set-start" class="btn btn-small" ${!sel || selIsStart ? 'disabled' : ''}>把选中砖${selLabel}设为起洗点</button>
+        <button type="button" id="wash-toggle-fear" class="btn btn-small" ${!sel || selIsStart ? 'disabled' : ''}>${selIsFear ? '把选中砖移出怕水砖' : `把选中砖${selLabel}标为怕水砖`}</button>
+        <button type="button" id="wash-clear" class="btn btn-small btn-ghost" ${!washStartId && washFearIds.length === 0 && tapedSeams.size === 0 ? 'disabled' : ''}>清空湿洗计划</button>
+      </div>
+      ${verdict}
+      ${tapedHtml}`;
+  }
+
+  function onWashClick(e: MouseEvent): void {
+    const target = e.target as HTMLElement;
+    const tapeBtn = target.closest<HTMLElement>('[data-wash-tape]');
+    if (tapeBtn) {
+      confirmTape(tapeBtn.dataset.washTape!);
+      return;
+    }
+    const fearRemove = target.closest<HTMLElement>('[data-wash-fear-remove]');
+    if (fearRemove) {
+      const id = fearRemove.dataset.washFearRemove!;
+      const t = getTile(state, id);
+      washFearIds = washFearIds.filter((x) => x !== id);
+      persistWash();
+      addLog('info', `砖 ${t?.number ?? '?'} 已移出怕水砖。`);
+      refreshWashNotice();
+      renderAll();
+      return;
+    }
+    if (target.id === 'wash-set-start' && selectedTileId) {
+      const t = getTile(state, selectedTileId);
+      washStartId = selectedTileId;
+      washFearIds = washFearIds.filter((x) => x !== selectedTileId);
+      persistWash();
+      addLog('info', `砖 ${t?.number ?? '?'} 已设为起洗点。`);
+      refreshWashNotice();
+      renderAll();
+      return;
+    }
+    if (target.id === 'wash-toggle-fear' && selectedTileId && selectedTileId !== washStartId) {
+      const t = getTile(state, selectedTileId);
+      if (washFearIds.includes(selectedTileId)) {
+        washFearIds = washFearIds.filter((x) => x !== selectedTileId);
+        addLog('info', `砖 ${t?.number ?? '?'} 已移出怕水砖。`);
+      } else {
+        washFearIds = [...washFearIds, selectedTileId];
+        addLog('info', `砖 ${t?.number ?? '?'} 已标为怕水砖。`);
+      }
+      persistWash();
+      refreshWashNotice();
+      renderAll();
+      return;
+    }
+    if (target.id === 'wash-clear') {
+      resetWash();
+      notice = { kind: 'info', text: '湿洗计划已清空（起洗点、怕水砖与全部贴带确认）。' };
+      addLog('info', notice.text);
+      renderAll();
+    }
+  }
 
   /* ---------------- 渲染 ---------------- */
 
@@ -179,6 +375,7 @@ export function createApp(root: HTMLElement): AppHandle {
       preview: preview ?? dragPreview,
       previewInvalid,
       colorMap: groupColorMap(state),
+      wash: washOverlay(),
     });
   }
 
@@ -257,19 +454,27 @@ export function createApp(root: HTMLElement): AppHandle {
       seamList.innerHTML = '<p class="muted">还没有接缝。用两块砖的边条登记第一条缝吧。</p>';
       return;
     }
+    const plan = currentWashPlan();
+    const toTapeSet = new Set(plan.status === 'plan' ? plan.toTape : []);
     seamList.innerHTML = state.seams
       .map((s) => {
         const a = getTile(state, s.a);
         const b = getTile(state, s.b);
+        const taped = tapedSeams.has(s.id);
         return `
-        <div class="seam-row ${selectedSeamId === s.id ? 'active' : ''}" data-seam-row="${s.id}">
+        <div class="seam-row ${selectedSeamId === s.id ? 'active' : ''} ${toTapeSet.has(s.id) ? 'to-tape' : ''}" data-seam-row="${s.id}">
           <div class="seam-desc">
             <b>J${s.no}</b>
             <span>砖 ${escapeHtml(a?.number ?? '?')} · ${EDGE_LABELS[s.ea]}</span>
             <span class="seam-x">↔</span>
             <span>砖 ${escapeHtml(b?.number ?? '?')} · ${EDGE_LABELS[s.eb]}</span>
           </div>
-          <button class="btn btn-small btn-danger-ghost" type="button" data-seam-remove="${s.id}">拆缝</button>
+          <div class="seam-row-actions">
+            ${taped
+              ? '<span class="tape-badge" title="已确认贴带，该缝阻水">已贴带</span>'
+              : `<button class="btn btn-small btn-tape" type="button" data-seam-tape="${s.id}" title="确认在这条缝上贴防水带">贴带</button>`}
+            <button class="btn btn-small btn-danger-ghost" type="button" data-seam-remove="${s.id}">拆缝</button>
+          </div>
         </div>`;
       })
       .join('');
@@ -281,6 +486,7 @@ export function createApp(root: HTMLElement): AppHandle {
     renderSeamStatus();
     renderInspect();
     renderSeamList();
+    renderWash();
     renderLog();
   }
 
@@ -288,10 +494,19 @@ export function createApp(root: HTMLElement): AppHandle {
 
   function commit(r: OpResult): void {
     if (r.ok) {
+      // 改图复核：拆缝或缝两侧砖移动/转动 → 取消该缝的贴带确认
+      const kept = pruneTapedSeams(state, r.state, tapedSeams);
+      const dropped = tapedSeams.size - kept.size;
+      tapedSeams = kept;
       state = r.state;
-      notice = { kind: 'ok', text: r.message };
-      addLog('ok', r.message);
+      let message = r.message;
+      if (dropped > 0) {
+        message += ` 注意：${dropped} 条接缝的贴带确认因拆缝或砖体移动/转动而取消，需重新贴带。`;
+      }
+      notice = { kind: 'ok', text: message };
+      addLog('ok', message);
       saveState(state);
+      persistWash();
       if (noticeTimer) clearTimeout(noticeTimer);
       noticeTimer = setTimeout(() => {
         if (notice?.kind === 'ok') {
@@ -301,7 +516,7 @@ export function createApp(root: HTMLElement): AppHandle {
       }, 8000);
       renderAll();
     } else {
-      // 失败：只刷新提示与记录，方格图/表单/记录均保持原样
+      // 失败：只刷新提示与记录，方格图/表单/记录/贴带确认均保持原样
       notice = { kind: 'error', text: r.error };
       addLog('error', r.error);
       renderNotice();
@@ -319,6 +534,7 @@ export function createApp(root: HTMLElement): AppHandle {
       renderGrid();
       renderSeamStatus();
       renderInspect();
+      renderWash();
       return;
     }
     if (pendingEdge.tileId === tileId && pendingEdge.edge === edge) {
@@ -347,6 +563,7 @@ export function createApp(root: HTMLElement): AppHandle {
       renderGrid();
       renderSeamStatus();
       renderInspect();
+      renderWash();
     }
   }
 
@@ -451,6 +668,7 @@ export function createApp(root: HTMLElement): AppHandle {
     window.addEventListener('pointercancel', cancelDrag, { once: true });
     renderGrid();
     renderInspect();
+    renderWash();
   }
 
   function onGridClick(e: MouseEvent): void {
@@ -481,6 +699,7 @@ export function createApp(root: HTMLElement): AppHandle {
       renderGrid();
       renderInspect();
       renderSeamList();
+      renderWash();
       return;
     }
     // 点空白：取消接缝选中
@@ -523,6 +742,12 @@ export function createApp(root: HTMLElement): AppHandle {
       const r = removeSeam(state, id);
       if (selectedSeamId === id) selectedSeamId = null;
       commit(r);
+      return;
+    }
+    const tapeBtn = target.closest<HTMLElement>('[data-seam-tape]');
+    if (tapeBtn) {
+      e.stopPropagation();
+      confirmTape(tapeBtn.dataset.seamTape!);
       return;
     }
     const row = target.closest<HTMLElement>('[data-seam-row]');
@@ -573,16 +798,23 @@ export function createApp(root: HTMLElement): AppHandle {
 
   /* ---------------- 顶部按钮 ---------------- */
 
-  function loadDemo(kind: 'main' | 'conflict'): void {
-    state = kind === 'main' ? buildDemoState() : buildOverlapDemoState();
+  function loadDemo(kind: 'main' | 'conflict' | 'wash'): void {
+    state = kind === 'main'
+      ? buildDemoState()
+      : kind === 'conflict'
+        ? buildOverlapDemoState()
+        : buildWashDemoState();
     pendingEdge = null;
     selectedSeamId = null;
     selectedTileId = state.tiles[0]?.id ?? null;
     numberInput.value = '';
+    resetWash(); // 换演示图时一并清除湿洗选砖与贴带确认
     saveState(state);
     const text = kind === 'main'
       ? '主演示场景已载入：砖 1 与砖 6 为锁定砖，J1–J4 为已登记接缝。可直接试拆缝或继续接新缝。'
-      : '叠格冲突演练已载入：请依次点 砖1 的「下边」和 砖3 的「上边」，将看到“同组砖叠格”拦截，原图与记录不变。';
+      : kind === 'conflict'
+        ? '叠格冲突演练已载入：请依次点 砖1 的「下边」和 砖3 的「上边」，将看到“同组砖叠格”拦截，原图与记录不变。'
+        : '湿洗演练已载入：砖 1-4 由 J1–J3 连成组，砖 5 与砖 1、砖 4 相邻但没登记接缝（不可封共边）。在⑤设起洗点与怕水砖试试：起洗 1 怕水 3 → 待贴 1 条；起洗 1 怕水 4 → 漏水路径。';
     notice = { kind: 'info', text };
     addLog('info', text);
     renderAll();
@@ -592,6 +824,7 @@ export function createApp(root: HTMLElement): AppHandle {
     const id = (e.target as HTMLElement).id;
     if (id === 'btn-demo') loadDemo('main');
     else if (id === 'btn-demo-conflict') loadDemo('conflict');
+    else if (id === 'btn-demo-wash') loadDemo('wash');
     else if (id === 'btn-clear') {
       if (!clearArmed) {
         clearArmed = true;
@@ -611,8 +844,9 @@ export function createApp(root: HTMLElement): AppHandle {
         pendingEdge = null;
         selectedTileId = null;
         selectedSeamId = null;
+        resetWash(); // 清空时一并清除湿洗选砖与贴带确认
         clearSavedState();
-        notice = { kind: 'info', text: '已清空方格图与全部接缝记录。' };
+        notice = { kind: 'info', text: '已清空方格图、全部接缝记录与湿洗计划。' };
         addLog('info', notice.text);
         renderAll();
       }
@@ -633,6 +867,7 @@ export function createApp(root: HTMLElement): AppHandle {
   root.querySelector('#register-form')!.addEventListener('submit', onRegisterSubmit);
   inspectCard.addEventListener('click', onSidebarClick);
   seamList.addEventListener('click', onSidebarClick);
+  washBody.addEventListener('click', onWashClick);
   inspectCard.addEventListener('submit', onLockSubmit);
   noticeBox.addEventListener('click', onTopClick);
   document.addEventListener('keydown', onKeyDown);
